@@ -5,16 +5,11 @@
  * constraint triggers and append-only rules are exactly what a mock would
  * fake, so these run against the database itself.
  *
- * Needs TEST_DATABASE_URL pointing at a disposable database: every run drops
- * and rebuilds its schema from the real migrations in drizzle/. CI provides
- * one (a Postgres service in .github/workflows/ci.yml) and fails if it's
- * missing; locally the suite is skipped with a notice when it isn't set.
+ * Runs in its own disposable database, rebuilt from the real migrations on
+ * every run (see test/ledger-db.ts for TEST_DATABASE_URL and CI behavior).
  */
-import path from 'node:path'
 import { sql } from 'drizzle-orm'
-import { drizzle } from 'drizzle-orm/node-postgres'
-import { migrate } from 'drizzle-orm/node-postgres/migrator'
-import { Pool } from 'pg'
+import type { Pool } from 'pg'
 import type { LedgerDb } from '@/lib/server/ledger/db'
 import * as schema from '@/lib/server/ledger/schema'
 import {
@@ -25,19 +20,9 @@ import {
 	LedgerError,
 	postJournalEntry,
 } from '@/lib/server/ledger/ledger'
+import { createLedgerTestDb, describeWithLedgerDb } from '../../test/ledger-db'
 
-const url = process.env.TEST_DATABASE_URL
-
-if (!url && process.env.CI) {
-	throw new Error('TEST_DATABASE_URL must be set in CI for the ledger tests')
-}
-if (!url) {
-	console.warn('Skipping ledger tests: TEST_DATABASE_URL is not set')
-}
-
-const describeDb = url ? describe : describe.skip
-
-describeDb('shadow ledger (Postgres)', () => {
+describeWithLedgerDb('shadow ledger (Postgres)', () => {
 	let pool: Pool
 	let db: LedgerDb
 	let alice: string
@@ -45,14 +30,7 @@ describeDb('shadow ledger (Postgres)', () => {
 	let clearing: string
 
 	beforeAll(async () => {
-		pool = new Pool({ connectionString: url, max: 5 })
-		db = drizzle(pool, { schema })
-		await db.execute(sql`drop schema if exists public cascade`)
-		await db.execute(sql`drop schema if exists drizzle cascade`)
-		await db.execute(sql`create schema public`)
-		await migrate(db, {
-			migrationsFolder: path.join(process.cwd(), 'drizzle'),
-		})
+		;({ db, pool } = await createLedgerTestDb('core'))
 
 		alice = await findOrCreateBankAccount(db, {
 			appwriteUserId: 'user-alice',
