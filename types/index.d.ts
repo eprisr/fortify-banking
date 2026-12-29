@@ -161,7 +161,12 @@ declare type TransferParams = {
 	sourceFundingSourceUrl: string
 	destinationFundingSourceUrl: string
 	amount: string
+	idempotencyKey?: string
 }
+
+declare type CreateTransferResult =
+	| { ok: true; location: string }
+	| { ok: false; definitive: boolean; error: string }
 
 declare type AddFundingSourceParams = {
 	dwollaCustomerId: string
@@ -411,6 +416,8 @@ declare interface CreateTransactionProps {
 }
 
 declare interface TransferFundsProps {
+	/** One UUID per logical submission attempt, generated on the client (ADR-017). */
+	idempotencyKey: string
 	senderBankDocumentId: string
 	receiverShareableId: string
 	amount: string

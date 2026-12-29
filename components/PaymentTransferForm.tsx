@@ -38,6 +38,9 @@ const PaymentTransferForm = ({
 		useState<DwollaCustomerStatus | null>(null)
 	const [isSubmitting, setIsSubmitting] = useState(false)
 	const [submitError, setSubmitError] = useState('')
+	// One key per logical attempt (ADR-017): created on entering review, reused
+	// by every retry from there, replaced if the user goes back and edits.
+	const [idempotencyKey, setIdempotencyKey] = useState('')
 
 	useEffect(() => {
 		if (isDemo || needsBankLink) return
@@ -71,11 +74,12 @@ const PaymentTransferForm = ({
 
 	const goToReview = () => {
 		if (!canContinue) return
+		setIdempotencyKey(crypto.randomUUID())
 		setStep('review')
 	}
 
 	const submitTransfer = async () => {
-		if (!fromAccount || !destination) return
+		if (!fromAccount || !destination || !idempotencyKey) return
 		setIsSubmitting(true)
 		setSubmitError('')
 
@@ -91,6 +95,7 @@ const PaymentTransferForm = ({
 				: destination.recipient.shareableId
 
 		const res = await transferFunds({
+			idempotencyKey,
 			senderBankDocumentId: fromAccount.appwriteItemId,
 			receiverShareableId,
 			amount: amount.toFixed(2),

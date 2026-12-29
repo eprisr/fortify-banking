@@ -243,6 +243,19 @@ export function amountToWords(amount: number): string {
 
 export const TRANSFER_LIMITS = { verified: 10_000, unverified: 5_000 } as const
 
+/**
+ * Converts a dollar amount string with at most two decimals ("25", "25.5",
+ * "25.00") to integer cents, without floating-point math: 0.1 + 0.2 is not a
+ * banking number. Throws on anything else.
+ */
+export const toCents = (amount: string): number => {
+	const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(amount.trim())
+	if (!match) throw new Error(`Not a dollar amount: ${amount}`)
+	const cents = Number(match[1]) * 100 + Number((match[2] ?? '').padEnd(2, '0'))
+	if (!Number.isSafeInteger(cents)) throw new Error(`Amount too large: ${amount}`)
+	return cents
+}
+
 export const parseStringify = (value: any) => JSON.parse(JSON.stringify(value))
 
 export const removeSpecialCharacters = (value: string) => {

@@ -102,11 +102,23 @@ export const getDwollaCustomer = async (customerUrl: string) => {
 	}
 }
 
+/**
+ * Creates a Dwolla transfer. With idempotencyKey, a retry of the same key
+ * within Dwolla's 24-hour window returns the original transfer instead of
+ * creating a second one (ADR-017).
+ *
+ * The result says whether a failure is definitive. A 4xx (other than 408,
+ * 409 or 429) means Dwolla rejected the request and no transfer exists. A
+ * network error or 5xx is not definitive: the transfer may have been created,
+ * so the caller must not treat it as failed and should retry with the same
+ * key instead.
+ */
 export const createTransfer = async ({
 	sourceFundingSourceUrl,
 	destinationFundingSourceUrl,
 	amount,
-}: TransferParams) => {
+	idempotencyKey,
+}: TransferParams): Promise<CreateTransferResult> => {
 	try {
 		const requestBody = {
 			_links: {
@@ -122,11 +134,32 @@ export const createTransfer = async ({
 				value: amount,
 			},
 		}
-		return await dwollaClient
-			.post('transfers', requestBody)
-			.then((res) => res.headers.get('location'))
+		const res = await dwollaClient.post(
+			'transfers',
+			requestBody,
+			idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined,
+		)
+		const location = res.headers.get('location')
+		if (!location) {
+			return { ok: false, definitive: false, error: 'No transfer location' }
+		}
+		return { ok: true, location }
 	} catch (err: any) {
-		console.error('Creating transfer failed: ', err, err.body?._embedded)
+		console.error('Creating transfer failed: ', err, err?.body?._embedded)
+		const status: number | undefined = err?.status
+		const definitive =
+			typeof status === 'number' &&
+			status >= 400 &&
+			status < 500 &&
+			![408, 409, 429].includes(status)
+		return {
+			ok: false,
+			definitive,
+			error:
+				err?.body?._embedded?.errors?.[0]?.message ??
+				err?.body?.message ??
+				'Failed to create transfer',
+		}
 	}
 }
 

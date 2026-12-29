@@ -32,6 +32,22 @@ jest.mock('@/lib/actions/transaction.actions', () => ({
 	createTransaction: jest.fn(),
 }))
 
+// The shadow ledger is mocked at its module boundary: its real behavior
+// against Postgres is covered in __tests__/ledger/. These tests check how
+// transferFunds drives it (ADR-017).
+jest.mock('@/lib/server/ledger/db', () => ({ getLedgerDb: jest.fn(() => ({})) }))
+jest.mock('@/lib/server/ledger/ledger', () => ({
+	LedgerError: class LedgerError extends Error {},
+	findOrCreateBankAccount: jest.fn(
+		async (_db: unknown, { appwriteBankId }: { appwriteBankId: string }) =>
+			`ledger-${appwriteBankId}`,
+	),
+}))
+jest.mock('@/lib/server/ledger/transfers', () => ({
+	initiateTransfer: jest.fn(),
+	transitionTransfer: jest.fn(),
+}))
+
 // jest.setup.tsx globally jest.mocks this module (for the component test
 // suite's benefit) — undo that here so the real transferFunds runs.
 jest.unmock('@/lib/actions/user.actions')
@@ -40,11 +56,24 @@ import { cookies } from 'next/headers'
 import { transferFunds } from '@/lib/actions/user.actions'
 import { createAdminClient, createSessionClient } from '@/lib/server/appwrite'
 import { createTransaction } from '@/lib/actions/transaction.actions'
+import {
+	initiateTransfer,
+	transitionTransfer,
+} from '@/lib/server/ledger/transfers'
 
 const mockCookies = cookies as unknown as jest.Mock
 const mockCreateAdminClient = createAdminClient as jest.Mock
 const mockCreateSessionClient = createSessionClient as jest.Mock
 const mockCreateTransaction = createTransaction as jest.Mock
+const mockInitiateTransfer = initiateTransfer as jest.Mock
+const mockTransitionTransfer = transitionTransfer as jest.Mock
+
+const IDEMPOTENCY_KEY = '7c1f0a2e-4b5d-4e8f-9a1b-2c3d4e5f6a7b'
+
+const ledgerTransfer = (status: string) => ({
+	transfer: { id: 'ledger-transfer-1', status },
+	created: status === 'initiated',
+})
 
 const senderBankRow = {
 	$id: 'bank-sender-1',
@@ -117,6 +146,7 @@ function mockTable({
 }
 
 const validParams = () => ({
+	idempotencyKey: IDEMPOTENCY_KEY,
 	senderBankDocumentId: senderBankRow.$id,
 	receiverShareableId: encryptId(receiverBankRow.accountId),
 	amount: '25.00',
@@ -126,6 +156,8 @@ const validParams = () => ({
 
 beforeEach(() => {
 	mockCreateTransaction.mockResolvedValue({ $id: 'transaction-1' })
+	mockInitiateTransfer.mockResolvedValue(ledgerTransfer('initiated'))
+	mockTransitionTransfer.mockResolvedValue({ changed: true })
 })
 
 describe('transferFunds — happy path', () => {
@@ -195,6 +227,215 @@ describe('transferFunds — encrypted bank credentials (ADR-016)', () => {
 		expect(dwollaBody._links.destination.href).toBe(
 			receiverBankRow.fundingSourceUrl,
 		)
+	})
+})
+
+describe('transferFunds — shadow ledger and idempotency (ADR-017)', () => {
+	const captureDwolla = (
+		respond: () => Response = () =>
+			new HttpResponse(null, {
+				status: 201,
+				headers: { Location: `${DWOLLA_BASE}/transfers/transfer-123` },
+			}),
+	) => {
+		const calls: { idempotencyKey: string | null }[] = []
+		server.use(
+			http.post(`${DWOLLA_BASE}/transfers`, ({ request }) => {
+				calls.push({ idempotencyKey: request.headers.get('Idempotency-Key') })
+				return respond()
+			}),
+		)
+		return calls
+	}
+
+	it('records the transfer in the ledger before calling Dwolla, in cents, under the client key', async () => {
+		mockTable()
+		const order: string[] = []
+		mockInitiateTransfer.mockImplementation(async () => {
+			order.push('ledger')
+			return ledgerTransfer('initiated')
+		})
+		server.use(
+			http.post(`${DWOLLA_BASE}/transfers`, () => {
+				order.push('dwolla')
+				return new HttpResponse(null, {
+					status: 201,
+					headers: { Location: `${DWOLLA_BASE}/transfers/transfer-123` },
+				})
+			}),
+		)
+
+		await transferFunds(validParams())
+
+		expect(order).toEqual(['ledger', 'dwolla'])
+		expect(mockInitiateTransfer).toHaveBeenCalledWith(expect.anything(), {
+			idempotencyKey: IDEMPOTENCY_KEY,
+			senderAccountId: `ledger-${senderBankRow.$id}`,
+			receiverAccountId: `ledger-${receiverBankRow.$id}`,
+			amountCents: 2500,
+			description: 'Transfer to Jane Doe',
+		})
+	})
+
+	it('sends the same idempotency key to Dwolla and records the Dwolla reference', async () => {
+		mockTable()
+		const calls = captureDwolla()
+
+		const result = await transferFunds(validParams())
+
+		expect(result).toEqual({ success: true, data: null })
+		expect(calls).toEqual([{ idempotencyKey: IDEMPOTENCY_KEY }])
+		expect(mockTransitionTransfer).toHaveBeenCalledWith(expect.anything(), {
+			transferId: 'ledger-transfer-1',
+			to: 'pending_clearing',
+			reason: 'Dwolla accepted the transfer',
+			externalRef: `${DWOLLA_BASE}/transfers/transfer-123`,
+		})
+	})
+
+	it.each(['pending_clearing', 'settled'])(
+		'a retry of an already-%s transfer succeeds without calling Dwolla again',
+		async (status) => {
+			mockTable()
+			mockInitiateTransfer.mockResolvedValue(ledgerTransfer(status))
+			const calls = captureDwolla()
+
+			const result = await transferFunds(validParams())
+
+			expect(result).toEqual({ success: true, data: null })
+			expect(calls).toHaveLength(0)
+			expect(mockTransitionTransfer).not.toHaveBeenCalled()
+			expect(mockCreateTransaction).not.toHaveBeenCalled()
+		},
+	)
+
+	it.each(['failed', 'returned'])(
+		'a retry of a %s transfer is refused without calling Dwolla',
+		async (status) => {
+			mockTable()
+			mockInitiateTransfer.mockResolvedValue(ledgerTransfer(status))
+			const calls = captureDwolla()
+
+			const result = await transferFunds(validParams())
+
+			expect(result.success).toBe(false)
+			expect(calls).toHaveLength(0)
+		},
+	)
+
+	it('a retry of a still-initiated transfer re-sends the same key, so Dwolla can return the original', async () => {
+		mockTable()
+		mockInitiateTransfer.mockResolvedValue({
+			...ledgerTransfer('initiated'),
+			created: false,
+		})
+		const calls = captureDwolla()
+
+		const result = await transferFunds(validParams())
+
+		expect(result).toEqual({ success: true, data: null })
+		expect(calls).toEqual([{ idempotencyKey: IDEMPOTENCY_KEY }])
+	})
+
+	it('marks the transfer failed (reversing the ledger) when Dwolla definitively rejects it', async () => {
+		mockTable()
+		captureDwolla(() =>
+			HttpResponse.json({ message: 'Invalid funding source' }, { status: 400 }),
+		)
+
+		const result = await transferFunds(validParams())
+
+		expect(result).toEqual({ success: false, error: 'Failed to create transfer' })
+		expect(mockTransitionTransfer).toHaveBeenCalledWith(
+			expect.anything(),
+			expect.objectContaining({ transferId: 'ledger-transfer-1', to: 'failed' }),
+		)
+		expect(mockCreateTransaction).not.toHaveBeenCalled()
+	})
+
+	it.each([500, 503, 429])(
+		'leaves the transfer initiated when the Dwolla outcome is unknown (HTTP %i)',
+		async (status) => {
+			mockTable()
+			captureDwolla(() => HttpResponse.json({ message: 'unavailable' }, { status }))
+
+			const result = await transferFunds(validParams())
+
+			expect(result.success).toBe(false)
+			expect(result.success === false && result.error).toMatch(
+				/won’t be charged twice/,
+			)
+			expect(mockTransitionTransfer).not.toHaveBeenCalled()
+			expect(mockCreateTransaction).not.toHaveBeenCalled()
+		},
+	)
+
+	it('leaves the transfer initiated when Dwolla is unreachable', async () => {
+		mockTable()
+		captureDwolla(() => HttpResponse.error())
+
+		const result = await transferFunds(validParams())
+
+		expect(result.success).toBe(false)
+		expect(mockTransitionTransfer).not.toHaveBeenCalled()
+	})
+
+	it('writes the Appwrite transaction record only from the attempt that actually submitted', async () => {
+		mockTable()
+		captureDwolla()
+		mockTransitionTransfer.mockResolvedValue({ changed: false })
+
+		const result = await transferFunds(validParams())
+
+		expect(result).toEqual({ success: true, data: null })
+		expect(mockCreateTransaction).not.toHaveBeenCalled()
+	})
+
+	it.each([
+		[
+			'a ledger error',
+			() => {
+				const { LedgerError } = jest.requireMock('@/lib/server/ledger/ledger')
+				return new LedgerError('Unknown ledger account(s): 3f2a-internal-id')
+			},
+		],
+		[
+			'a database error',
+			() =>
+				Object.assign(new Error('Failed query: insert into journal_entries'), {
+					cause: Object.assign(new Error('duplicate key value violates unique constraint'), {
+						code: '23505',
+					}),
+				}),
+		],
+		[
+			'a connection error',
+			() =>
+				Object.assign(new Error('connect ECONNREFUSED 10.0.0.5:5432'), {
+					code: 'ECONNREFUSED',
+				}),
+		],
+	])('never sends %s message to the browser (ADR-007)', async (_l, makeError) => {
+		mockTable()
+		mockInitiateTransfer.mockRejectedValue(makeError())
+
+		const result = await transferFunds(validParams())
+
+		expect(result).toEqual({ success: false, error: 'Failed to complete transfer' })
+	})
+
+	it.each([
+		['missing', undefined],
+		['not a UUID', 'retry-1'],
+	])('rejects a %s idempotency key before touching anything', async (_l, key) => {
+		const result = await transferFunds({
+			...validParams(),
+			idempotencyKey: key as unknown as string,
+		})
+
+		expect(result.success).toBe(false)
+		expect(mockCreateAdminClient).not.toHaveBeenCalled()
+		expect(mockInitiateTransfer).not.toHaveBeenCalled()
 	})
 })
 
