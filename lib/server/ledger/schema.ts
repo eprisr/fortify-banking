@@ -241,3 +241,18 @@ export const reconciliationExceptions = pgTable(
 			.where(sql`${t.resolvedAt} is null`),
 	],
 )
+
+/**
+ * Dwolla webhook events already processed (ADR-017). Dwolla can deliver the
+ * same event more than once and recommends deduplicating by event id; the
+ * primary key makes recording one idempotent.
+ */
+export const processedWebhookEvents = pgTable('processed_webhook_events', {
+	eventId: text('event_id').primaryKey(),
+	topic: text('topic').notNull(),
+	// What processing did: a transition, nothing to do, or not our transfer.
+	outcome: text('outcome').notNull(),
+	processedAt: timestamp('processed_at', { withTimezone: true })
+		.notNull()
+		.defaultNow(),
+})

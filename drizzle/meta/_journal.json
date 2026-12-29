@@ -29,6 +29,13 @@
       "when": 1798481986848,
       "tag": "0003_transfer_lifecycle_rules",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798573257720,
+      "tag": "0004_processed_webhook_events",
+      "breakpoints": true
     }
   ]
 }
