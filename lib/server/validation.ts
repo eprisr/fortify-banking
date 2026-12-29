@@ -29,6 +29,7 @@ export const signUpServerSchema = z.object({
 })
 
 export const transferServerSchema = z.object({
+	idempotencyKey: z.uuid({ error: 'Missing transfer reference, please try again' }),
 	senderBankDocumentId: z.string().min(1, { error: 'Select a bank account' }),
 	receiverShareableId: z
 		.string()

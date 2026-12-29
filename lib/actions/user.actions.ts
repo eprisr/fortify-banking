@@ -16,6 +16,7 @@ import {
 	parseStringify,
 	passwordField,
 	siteUrl,
+	toCents,
 	TRANSFER_LIMITS,
 } from '../utils'
 import { encryptId, decryptId } from '../server/encryption'
@@ -48,6 +49,12 @@ import {
 import { createTransaction } from './transaction.actions'
 import { notify, resolveNotificationsByType } from './notification.actions'
 import { DEMO_MODE_COOKIE, DEMO_USER, isDemoUserId } from '../demo-data'
+import { getLedgerDb } from '../server/ledger/db'
+import { findOrCreateBankAccount, LedgerError } from '../server/ledger/ledger'
+import {
+	initiateTransfer,
+	transitionTransfer,
+} from '../server/ledger/transfers'
 
 const {
 	APPWRITE_DATABASE_ID: DATABASE_ID,
@@ -776,6 +783,7 @@ export const transferFunds = async (
 		return { success: false, error: firstIssueMessage(parsed.error) }
 	}
 	const {
+		idempotencyKey,
 		senderBankDocumentId,
 		receiverShareableId,
 		amount,
@@ -819,35 +827,107 @@ export const transferFunds = async (
 		}
 		const receiverBank = receiverBankResult.data
 
-		const transfer = await createDwollaTransfer({
-			sourceFundingSourceUrl: senderBank.fundingSourceUrl,
-			destinationFundingSourceUrl: receiverBank.fundingSourceUrl,
-			amount: normalizedAmount,
+		// ADR-017: record the transfer in the shadow ledger first (sender ->
+		// clearing), keyed by the client's idempotency key. A retry of the
+		// same attempt finds this record instead of starting a second transfer.
+		const ledger = getLedgerDb()
+		const [senderLedgerAccountId, receiverLedgerAccountId] =
+			await Promise.all([
+				findOrCreateBankAccount(ledger, {
+					appwriteUserId: senderBank.userId,
+					appwriteBankId: senderBank.$id,
+					name: `Bank ${senderBank.$id}`,
+				}),
+				findOrCreateBankAccount(ledger, {
+					appwriteUserId: receiverBank.userId,
+					appwriteBankId: receiverBank.$id,
+					name: `Bank ${receiverBank.$id}`,
+				}),
+			])
+
+		const { transfer } = await initiateTransfer(ledger, {
+			idempotencyKey,
+			senderAccountId: senderLedgerAccountId,
+			receiverAccountId: receiverLedgerAccountId,
+			amountCents: toCents(normalizedAmount),
+			description: `Transfer to ${recipientName}`,
 		})
 
-		if (!transfer) throw new Error('Failed to create transfer')
+		if (transfer.status === 'failed' || transfer.status === 'returned') {
+			return {
+				success: false,
+				error: 'This transfer didn’t go through. Start a new one to try again.',
+			}
+		}
 
-		const newTransaction = await createTransaction({
-			name: recipientName,
-			email: recipientEmail,
-			amount: normalizedAmount,
-			senderId: senderBank.userId,
-			senderBankId: senderBank.$id,
-			receiverId: receiverBank.userId,
-			receiverBankId: receiverBank.$id,
-			note,
-		})
+		// Already submitted on an earlier attempt: nothing left to do.
+		if (transfer.status === 'initiated') {
+			// Same key to Dwolla, so a retry after an unknown outcome returns
+			// the transfer Dwolla already created rather than a second one.
+			const dwolla = await createDwollaTransfer({
+				sourceFundingSourceUrl: senderBank.fundingSourceUrl,
+				destinationFundingSourceUrl: receiverBank.fundingSourceUrl,
+				amount: normalizedAmount,
+				idempotencyKey,
+			})
 
-		if (!newTransaction) throw new Error('Failed to record transaction')
+			if (!dwolla.ok) {
+				if (dwolla.definitive) {
+					// Dwolla rejected it, so no money moved: reverse the ledger.
+					await transitionTransfer(ledger, {
+						transferId: transfer.id,
+						to: 'failed',
+						reason: `Dwolla rejected the transfer: ${dwolla.error}`,
+					})
+					return { success: false, error: 'Failed to create transfer' }
+				}
+				// Outcome unknown: leave it initiated. Retrying with the same
+				// key settles which it was.
+				return {
+					success: false,
+					error:
+						'We couldn’t confirm this transfer. Try again in a moment; you won’t be charged twice.',
+				}
+			}
+
+			const submitted = await transitionTransfer(ledger, {
+				transferId: transfer.id,
+				to: 'pending_clearing',
+				reason: 'Dwolla accepted the transfer',
+				externalRef: dwolla.location,
+			})
+
+			// The Appwrite record still drives transaction history in the UI.
+			// Written once, by whichever attempt actually submitted.
+			if (submitted.changed) {
+				const newTransaction = await createTransaction({
+					name: recipientName,
+					email: recipientEmail,
+					amount: normalizedAmount,
+					senderId: senderBank.userId,
+					senderBankId: senderBank.$id,
+					receiverId: receiverBank.userId,
+					receiverBankId: receiverBank.$id,
+					note,
+				})
+				if (!newTransaction) throw new Error('Failed to record transaction')
+			}
+		}
 
 		revalidatePath('/')
 
 		return { success: true, data: null }
 	} catch (error: any) {
 		console.error('Transfer Funds Error: ', error)
+		// Ledger and database errors can carry internal IDs, constraint
+		// details or connection info; never send those to the browser
+		// (ADR-007). Messages this function throws itself stay as they are.
+		const internal =
+			error instanceof LedgerError || error?.cause !== undefined || 'code' in (error ?? {})
 		return {
 			success: false,
-			error: error?.message || 'Failed to complete transfer',
+			error:
+				(!internal && error?.message) || 'Failed to complete transfer',
 		}
 	}
 }

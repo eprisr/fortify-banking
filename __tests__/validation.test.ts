@@ -135,6 +135,7 @@ describe('signUpServerSchema', () => {
 
 describe('transferServerSchema', () => {
 	const valid = {
+		idempotencyKey: '7c1f0a2e-4b5d-4e8f-9a1b-2c3d4e5f6a7b',
 		senderBankDocumentId: 'bank-1',
 		receiverShareableId: 'encrypted-payload',
 		amount: '$25.00',
@@ -152,6 +153,15 @@ describe('transferServerSchema', () => {
 	it('allows an omitted note', () => {
 		const { note, ...withoutNote } = valid
 		expect(transferServerSchema.safeParse(withoutNote).success).toBe(true)
+	})
+
+	it('requires a UUID idempotency key (ADR-017)', () => {
+		const { idempotencyKey, ...withoutKey } = valid
+		expect(transferServerSchema.safeParse(withoutKey).success).toBe(false)
+		expect(
+			transferServerSchema.safeParse({ ...valid, idempotencyKey: 'retry-1' })
+				.success,
+		).toBe(false)
 	})
 
 	it('rejects a garbage amount', () => {

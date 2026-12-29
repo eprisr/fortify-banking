@@ -409,6 +409,85 @@ describe('Payment Transfer Flow', () => {
 		})
 	})
 
+	describe('Idempotency key (ADR-017)', () => {
+		const UUID =
+			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+		const keyOf = (call: number) =>
+			(transferFunds as jest.Mock).mock.calls[call][0].idempotencyKey
+
+		beforeEach(() => {
+			render(
+				<PaymentTransferForm
+					accounts={[mockAccount, secondAccount]}
+					currentUser={mockUser}
+				/>,
+			)
+		})
+
+		async function reviewAndSend(amountDigits = '1000') {
+			await userEvent.selectOptions(
+				screen.getByTestId('account-picker-from-select'),
+				'item-1',
+			)
+			await userEvent.selectOptions(
+				screen.getByTestId('account-picker-to-select'),
+				'item-2',
+			)
+			await typeAmount(amountDigits)
+			await userEvent.click(
+				screen.getByRole('button', { name: /review transfer/i }),
+			)
+			await userEvent.click(
+				screen.getByRole('button', { name: /confirm & send/i }),
+			)
+		}
+
+		it('sends a UUID idempotency key with the transfer', async () => {
+			;(transferFunds as jest.Mock).mockResolvedValue(mockTransferSuccess)
+			await reviewAndSend()
+
+			await waitFor(() => expect(transferFunds).toHaveBeenCalledTimes(1))
+			expect(keyOf(0)).toMatch(UUID)
+		})
+
+		it('reuses the same key when the user retries from review after an error', async () => {
+			;(transferFunds as jest.Mock).mockResolvedValue({
+				success: false,
+				error: 'Try again',
+			})
+			await reviewAndSend()
+			await screen.findByText('Try again')
+
+			await userEvent.click(
+				screen.getByRole('button', { name: /confirm & send/i }),
+			)
+
+			await waitFor(() => expect(transferFunds).toHaveBeenCalledTimes(2))
+			expect(keyOf(1)).toBe(keyOf(0))
+		})
+
+		it('uses a new key after the user goes back and edits the transfer', async () => {
+			;(transferFunds as jest.Mock).mockResolvedValue({
+				success: false,
+				error: 'Try again',
+			})
+			await reviewAndSend()
+			await screen.findByText('Try again')
+
+			await userEvent.click(screen.getByRole('button', { name: /edit/i }))
+			await userEvent.click(
+				screen.getByRole('button', { name: /review transfer/i }),
+			)
+			await userEvent.click(
+				screen.getByRole('button', { name: /confirm & send/i }),
+			)
+
+			await waitFor(() => expect(transferFunds).toHaveBeenCalledTimes(2))
+			expect(keyOf(1)).toMatch(UUID)
+			expect(keyOf(1)).not.toBe(keyOf(0))
+		})
+	})
+
 	describe('Sending to another person', () => {
 		function renderForm() {
 			return render(
