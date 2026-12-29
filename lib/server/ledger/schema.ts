@@ -14,10 +14,13 @@
  */
 import { sql } from 'drizzle-orm'
 import {
+	type AnyPgColumn,
 	bigint,
 	check,
+	foreignKey,
 	index,
 	pgTable,
+	primaryKey,
 	text,
 	timestamp,
 	uniqueIndex,
@@ -69,17 +72,96 @@ export const accounts = pgTable(
 	],
 )
 
-export const journalEntries = pgTable('journal_entries', {
-	id: uuid('id').primaryKey().defaultRandom(),
-	description: text('description').notNull(),
-	occurredAt: timestamp('occurred_at', { withTimezone: true })
-		.notNull()
-		.defaultNow(),
-	createdAt: timestamp('created_at', { withTimezone: true })
-		.notNull()
-		.defaultNow(),
-	// ADR-017 adds `status` and a unique `idempotency_key` here.
+/**
+ * Transfer lifecycle (ADR-017 and its 2026-11-02 amendment). Statuses and
+ * the allowed (from, to) pairs are rows, seeded by migration, not code:
+ * changing a rule is a migration that edits these tables. Postgres enforces
+ * them (drizzle/0003_transfer_lifecycle_rules.sql).
+ */
+export const TRANSFER_STATUSES = [
+	'initiated',
+	'pending_clearing',
+	'settled',
+	'returned',
+	'failed',
+] as const
+export type TransferStatus = (typeof TRANSFER_STATUSES)[number]
+
+export const transferStatuses = pgTable('transfer_statuses', {
+	status: text('status').$type<TransferStatus>().primaryKey(),
 })
+
+export const transferStatusTransitions = pgTable(
+	'transfer_status_transitions',
+	{
+		fromStatus: text('from_status')
+			.$type<TransferStatus>()
+			.notNull()
+			.references(() => transferStatuses.status),
+		toStatus: text('to_status')
+			.$type<TransferStatus>()
+			.notNull()
+			.references(() => transferStatuses.status),
+	},
+	(t) => [primaryKey({ columns: [t.fromStatus, t.toStatus] })],
+)
+
+/**
+ * A transfer is one *initiating* entry (sender -> clearing) that carries the
+ * idempotency key, lifecycle status, receiver and Dwolla reference. Later
+ * settlement and reversal entries point back to it with parent_entry_id and
+ * carry none of those. Entries that aren't transfers (fees, adjustments)
+ * have neither status nor parent.
+ */
+export const journalEntries = pgTable(
+	'journal_entries',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		description: text('description').notNull(),
+		occurredAt: timestamp('occurred_at', { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+		createdAt: timestamp('created_at', { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+		// Initiating transfer entries only (ADR-017).
+		status: text('status')
+			.$type<TransferStatus>()
+			.references(() => transferStatuses.status),
+		idempotencyKey: text('idempotency_key'),
+		receiverAccountId: uuid('receiver_account_id').references(
+			() => accounts.id,
+			{ onDelete: 'restrict' },
+		),
+		// The Dwolla transfer URL, set when the transfer is submitted.
+		externalRef: text('external_ref'),
+		// Settlement and reversal entries only.
+		parentEntryId: uuid('parent_entry_id').references(
+			(): AnyPgColumn => journalEntries.id,
+			{ onDelete: 'restrict' },
+		),
+	},
+	(t) => [
+		uniqueIndex('journal_entries_idempotency_key_key')
+			.on(t.idempotencyKey)
+			.where(sql`${t.idempotencyKey} is not null`),
+		uniqueIndex('journal_entries_external_ref_key')
+			.on(t.externalRef)
+			.where(sql`${t.externalRef} is not null`),
+		index('journal_entries_parent_entry_id_idx').on(t.parentEntryId),
+		// An initiating transfer has status, key and receiver together.
+		check(
+			'journal_entries_transfer_fields_check',
+			sql`(${t.status} is null and ${t.idempotencyKey} is null and ${t.receiverAccountId} is null and ${t.externalRef} is null)
+				or (${t.status} is not null and ${t.idempotencyKey} is not null and ${t.receiverAccountId} is not null)`,
+		),
+		// Child entries never carry lifecycle fields.
+		check(
+			'journal_entries_child_check',
+			sql`${t.parentEntryId} is null or ${t.status} is null`,
+		),
+	],
+)
 
 export const postings = pgTable(
 	'postings',
@@ -101,5 +183,61 @@ export const postings = pgTable(
 		check('postings_amount_nonzero', sql`${t.amountCents} <> 0`),
 		index('postings_journal_entry_id_idx').on(t.journalEntryId),
 		index('postings_account_id_idx').on(t.accountId),
+	],
+)
+
+/** Append-only audit trail of status changes (ADR-017). Inserting a row here
+ * is the only way to change a transfer's status. */
+export const journalEntryTransitions = pgTable(
+	'journal_entry_transitions',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		journalEntryId: uuid('journal_entry_id')
+			.notNull()
+			.references(() => journalEntries.id, { onDelete: 'restrict' }),
+		fromStatus: text('from_status').$type<TransferStatus>().notNull(),
+		toStatus: text('to_status').$type<TransferStatus>().notNull(),
+		reason: text('reason').notNull(),
+		createdAt: timestamp('created_at', { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+	},
+	(t) => [
+		// Only pairs listed in transfer_status_transitions can be recorded.
+		foreignKey({
+			name: 'journal_entry_transitions_allowed_fk',
+			columns: [t.fromStatus, t.toStatus],
+			foreignColumns: [
+				transferStatusTransitions.fromStatus,
+				transferStatusTransitions.toStatus,
+			],
+		}),
+		index('journal_entry_transitions_entry_idx').on(t.journalEntryId),
+	],
+)
+
+/**
+ * Records that need a person to look at them (ADR-019). Created now for late
+ * returns: a return after settlement takes money back from a receiver who
+ * may already have spent it, so the shortfall must be visible.
+ */
+export const reconciliationExceptions = pgTable(
+	'reconciliation_exceptions',
+	{
+		id: uuid('id').primaryKey().defaultRandom(),
+		kind: text('kind').notNull(),
+		journalEntryId: uuid('journal_entry_id')
+			.notNull()
+			.references(() => journalEntries.id, { onDelete: 'restrict' }),
+		detail: text('detail').notNull(),
+		createdAt: timestamp('created_at', { withTimezone: true })
+			.notNull()
+			.defaultNow(),
+		resolvedAt: timestamp('resolved_at', { withTimezone: true }),
+	},
+	(t) => [
+		index('reconciliation_exceptions_open_idx')
+			.on(t.createdAt)
+			.where(sql`${t.resolvedAt} is null`),
 	],
 )
